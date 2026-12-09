@@ -72,3 +72,13 @@ npm run build
 
 echo "ci_post_clone.sh: syncing web build + regenerating Capacitor's native config..."
 npx cap sync ios
+
+# Xcode Cloud archives with automatic Swift package resolution disabled, so a
+# Package.resolved that's even slightly out of step with
+# CapApp-SPM/Package.swift (which `cap sync` just rewrote above, e.g. after a
+# Capacitor version bump) fails the whole build with "an out-of-date resolved
+# file was detected". Resolving explicitly here, while resolution is still
+# allowed, regenerates Package.resolved to match - so a Capacitor upgrade can't
+# trip this again even if nobody remembers to re-resolve and commit it.
+echo "ci_post_clone.sh: resolving Swift packages so Package.resolved matches Package.swift..."
+xcodebuild -resolvePackageDependencies -project ios/App/App.xcodeproj -scheme App
