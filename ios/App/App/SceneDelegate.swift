@@ -100,7 +100,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         ) { [weak self] result, _ in
             guard let self = self else { return }
             let needsFix = (result as? Bool) ?? false
-            if needsFix {
+            if needsFix, #available(iOS 16.0, *) {
                 self.performOrientationCycle()
             } else {
                 self.hideLaunchCurtain()
@@ -108,6 +108,7 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
     }
 
+    @available(iOS 16.0, *)
     private func performOrientationCycle() {
         guard let windowScene = window?.windowScene else {
             hideLaunchCurtain()
