@@ -82,16 +82,22 @@ async function sendEmail(to: string, subject: string, html: string): Promise<Ema
 //
 // This is a deliberately pragmatic ICS reader, not a full RFC 5545
 // implementation:
-//   - Handles non-recurring VEVENTs, plus simple FREQ=DAILY / FREQ=WEEKLY
-//     RRULEs (matched by weekday only - no COUNT/UNTIL/EXDATE/multi-BYDAY).
-//   - All-day (VALUE=DATE) events block the whole local day.
-//   - Timestamps ending in "Z" are read as literal UTC instants; anything
-//     else (floating time, or a TZID this doesn't try to resolve) is read as
-//     wall-clock time in ICS_TIMEZONE.
+//   - Recurring events are expanded for DAILY / WEEKLY / MONTHLY / YEARLY
+//     rules, including INTERVAL, BYDAY (with ordinals like 3FR), BYMONTHDAY,
+//     BYMONTH, COUNT, UNTIL and EXDATE, and moved/edited single instances
+//     (RECURRENCE-ID). Occurrences keep the same local wall-clock time all
+//     year, so DST changes don't shift a recurring 10am meeting.
+//   - All-day (VALUE=DATE) events block their whole local day(s), including
+//     multi-day events such as a trip.
+//   - CANCELLED events are ignored. TRANSPARENT ("free") is not honored.
+//   - Timestamps ending in "Z" are read as literal UTC instants; a TZID that is
+//     a real IANA zone is honored; anything else (floating time, or a
+//     Windows-style zone name) is read as wall-clock time in ICS_TIMEZONE.
 //   - Any fetch or parse failure "fails open" (treated as available) so a
 //     broken or unreachable calendar link never silently hides someone from
 //     being asked - the worst case is they get asked when they're actually
-//     busy, which they can just decline.
+//     busy, which they can just decline. Those failures are logged (see the
+//     "availability" log line in the handler) so they're diagnosable.
 // ---------------------------------------------------------------------------
 
 interface IcsEvent {
@@ -124,20 +130,33 @@ function zonedTimeToUtc(y: number, mo: number, d: number, h: number, mi: number,
   return new Date(guess.getTime() - diff)
 }
 
-function weekdayInZone(date: Date, timeZone: string): number {
-  const fmt = new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short' })
-  const wd = fmt.format(date)
-  return ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(wd)
-}
-
 function dateOnlyInZone(date: Date, timeZone: string): string {
   const fmt = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' })
   return fmt.format(date)
 }
 
+// A VEVENT's TZID parameter, if it names a real IANA zone; otherwise the
+// default. (Outlook's Windows-style names like "Eastern Standard Time" aren't
+// IANA ids, so they fall back to the community's zone - fine for a
+// single-region community.)
+function resolveZone(params: string, fallback: string): string {
+  const m = /TZID=([^;:]+)/.exec(params)
+  if (!m) return fallback
+  const id = m[1].replace(/^"|"$/g, '')
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: id })
+    return id
+  } catch {
+    return fallback
+  }
+}
+
+function isAllDayValue(value: string, params: string): boolean {
+  return params.includes('VALUE=DATE') || /^\d{8}$/.test(value)
+}
+
 function parseIcsDate(value: string, params: string, timeZone: string): Date {
-  const isAllDay = params.includes('VALUE=DATE') || /^\d{8}$/.test(value)
-  if (isAllDay) {
+  if (isAllDayValue(value, params)) {
     const y = Number(value.slice(0, 4))
     const mo = Number(value.slice(4, 6))
     const d = Number(value.slice(6, 8))
@@ -150,7 +169,17 @@ function parseIcsDate(value: string, params: string, timeZone: string): Date {
   const h = Number(value.slice(9, 11))
   const mi = Number(value.slice(11, 13))
   const s = Number(value.slice(13, 15)) || 0
-  return utc ? new Date(Date.UTC(y, mo - 1, d, h, mi, s)) : zonedTimeToUtc(y, mo, d, h, mi, s, timeZone)
+  return utc
+    ? new Date(Date.UTC(y, mo - 1, d, h, mi, s))
+    : zonedTimeToUtc(y, mo, d, h, mi, s, resolveZone(params, timeZone))
+}
+
+// ISO-8601 duration as used by the ICS DURATION property (PT1H30M, P1D, P1W).
+function parseIcsDuration(value: string): number | null {
+  const m = /^P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/.exec(value.trim())
+  if (!m) return null
+  const [, w, d, h, mi, s] = m.map((x) => (x ? Number(x) : 0))
+  return (((w * 7 + d) * 24 + h) * 60 + mi) * 60_000 + s * 1000
 }
 
 // ICS lines can be "folded" (continued onto the next line with a leading
@@ -168,104 +197,310 @@ function unfoldIcs(text: string): string[] {
   return lines
 }
 
-function eventsOnDate(icsText: string, targetDateStr: string, timeZone: string): IcsEvent[] {
-  const lines = unfoldIcs(icsText)
-  const results: IcsEvent[] = []
-  let inEvent = false
-  let dtstart: string | null = null
-  let dtstartParams = ''
-  let dtend: string | null = null
-  let dtendParams = ''
-  let rrule: string | null = null
+interface RawEvent {
+  uid: string | null
+  dtstart: string
+  dtstartParams: string
+  dtend: string | null
+  dtendParams: string
+  duration: string | null
+  rrule: string | null
+  exdates: Array<{ value: string; params: string }>
+  recurrenceId: { value: string; params: string } | null
+  cancelled: boolean
+}
 
-  const targetY = Number(targetDateStr.slice(0, 4))
-  const targetM = Number(targetDateStr.slice(5, 7))
-  const targetD = Number(targetDateStr.slice(8, 10))
-  const targetNoon = zonedTimeToUtc(targetY, targetM, targetD, 12, 0, 0, timeZone)
-  const targetWeekday = weekdayInZone(targetNoon, timeZone)
-
-  function flush() {
-    if (!dtstart) return
-    try {
-      const start = parseIcsDate(dtstart!, dtstartParams, timeZone)
-      const end = dtend ? parseIcsDate(dtend, dtendParams, timeZone) : new Date(start.getTime() + 60 * 60 * 1000)
-      const durationMs = end.getTime() - start.getTime()
-      const startDateStr = dateOnlyInZone(start, timeZone)
-
-      if (!rrule) {
-        if (startDateStr === targetDateStr) results.push({ start, end })
-        return
-      }
-
-      // Simple recurrence only: DAILY or WEEKLY, matched by weekday, with no
-      // COUNT/UNTIL/EXDATE bounds. Errs toward treating a maybe-recurring
-      // event as still happening rather than expanding the full rule.
-      if (startDateStr > targetDateStr) return
-      const freq = /FREQ=([A-Z]+)/.exec(rrule)?.[1]
-      if (freq === 'DAILY') {
-        const occStart = zonedTimeToUtc(
-          targetY,
-          targetM,
-          targetD,
-          start.getUTCHours(),
-          start.getUTCMinutes(),
-          start.getUTCSeconds(),
-          timeZone
-        )
-        results.push({ start: occStart, end: new Date(occStart.getTime() + durationMs) })
-      } else if (freq === 'WEEKLY') {
-        if (weekdayInZone(start, timeZone) === targetWeekday) {
-          const occStart = zonedTimeToUtc(
-            targetY,
-            targetM,
-            targetD,
-            start.getUTCHours(),
-            start.getUTCMinutes(),
-            start.getUTCSeconds(),
-            timeZone
-          )
-          results.push({ start: occStart, end: new Date(occStart.getTime() + durationMs) })
-        }
-      }
-    } catch (err) {
-      // Skip events we can't confidently parse rather than risk a false match.
-      console.error('failed to parse ICS event', err)
-    }
-  }
-
-  for (const rawLine of lines) {
+function parseRawEvents(icsText: string): RawEvent[] {
+  const out: RawEvent[] = []
+  let cur: RawEvent | null = null
+  for (const rawLine of unfoldIcs(icsText)) {
     const line = rawLine.trim()
     if (line === 'BEGIN:VEVENT') {
-      inEvent = true
-      dtstart = null
-      dtend = null
-      rrule = null
-      dtstartParams = ''
-      dtendParams = ''
+      cur = {
+        uid: null,
+        dtstart: '',
+        dtstartParams: '',
+        dtend: null,
+        dtendParams: '',
+        duration: null,
+        rrule: null,
+        exdates: [],
+        recurrenceId: null,
+        cancelled: false
+      }
       continue
     }
     if (line === 'END:VEVENT') {
-      if (inEvent) flush()
-      inEvent = false
+      if (cur && cur.dtstart) out.push(cur)
+      cur = null
       continue
     }
-    if (!inEvent) continue
-
+    if (!cur) continue
     const colonIdx = line.indexOf(':')
     if (colonIdx === -1) continue
     const key = line.slice(0, colonIdx)
     const value = line.slice(colonIdx + 1)
     const [name, ...paramParts] = key.split(';')
     const params = paramParts.join(';')
+    switch (name) {
+      case 'UID':
+        cur.uid = value
+        break
+      case 'DTSTART':
+        cur.dtstart = value
+        cur.dtstartParams = params
+        break
+      case 'DTEND':
+        cur.dtend = value
+        cur.dtendParams = params
+        break
+      case 'DURATION':
+        cur.duration = value
+        break
+      case 'RRULE':
+        cur.rrule = value
+        break
+      case 'EXDATE':
+        for (const v of value.split(',')) if (v) cur.exdates.push({ value: v, params })
+        break
+      case 'RECURRENCE-ID':
+        cur.recurrenceId = { value, params }
+        break
+      case 'STATUS':
+        if (value.trim().toUpperCase() === 'CANCELLED') cur.cancelled = true
+        break
+    }
+  }
+  return out
+}
 
-    if (name === 'DTSTART') {
-      dtstart = value
-      dtstartParams = params
-    } else if (name === 'DTEND') {
-      dtend = value
-      dtendParams = params
-    } else if (name === 'RRULE') {
-      rrule = value
+// --- calendar-day arithmetic -------------------------------------------------
+// A "day number" is whole days since 1970-01-01 for a calendar date, with no
+// time zone or DST involved - the right unit for recurrence rules, which are
+// defined in terms of local calendar days.
+const WEEKDAY_CODES = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA']
+
+function dayNum(y: number, mo: number, d: number): number {
+  return Math.round(Date.UTC(y, mo - 1, d) / 86_400_000)
+}
+function fromDayNum(n: number): { y: number; mo: number; d: number } {
+  const dt = new Date(n * 86_400_000)
+  return { y: dt.getUTCFullYear(), mo: dt.getUTCMonth() + 1, d: dt.getUTCDate() }
+}
+function weekdayOfDayNum(n: number): number {
+  return (((n + 4) % 7) + 7) % 7 // 1970-01-01 was a Thursday
+}
+function daysInMonth(y: number, mo: number): number {
+  return new Date(Date.UTC(y, mo, 0)).getUTCDate()
+}
+function dayString(n: number): string {
+  const { y, mo, d } = fromDayNum(n)
+  return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`
+}
+function localParts(date: Date, timeZone: string) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    hour12: false,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit'
+  }).formatToParts(date)
+  const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? '0')
+  return {
+    y: get('year'),
+    mo: get('month'),
+    d: get('day'),
+    h: get('hour') === 24 ? 0 : get('hour'),
+    mi: get('minute'),
+    s: get('second')
+  }
+}
+
+interface ByDay {
+  n: number | null
+  wd: number
+}
+function parseByDay(v: string | undefined): ByDay[] {
+  if (!v) return []
+  const out: ByDay[] = []
+  for (const part of v.split(',')) {
+    const m = /^([+-]?\d+)?([A-Z]{2})$/.exec(part.trim())
+    if (!m) continue
+    const wd = WEEKDAY_CODES.indexOf(m[2])
+    if (wd >= 0) out.push({ n: m[1] ? Number(m[1]) : null, wd })
+  }
+  return out
+}
+
+function parseRrule(rrule: string): Record<string, string> {
+  const rule: Record<string, string> = {}
+  for (const part of rrule.split(';')) {
+    const eq = part.indexOf('=')
+    if (eq > 0) rule[part.slice(0, eq).toUpperCase()] = part.slice(eq + 1)
+  }
+  return rule
+}
+
+// Does the nth-weekday-of-month selector (e.g. 2TU, -1FR) match this date?
+function nthWeekdayMatches(n: number, y: number, mo: number, d: number): boolean {
+  if (n > 0) return Math.ceil(d / 7) === n
+  const dim = daysInMonth(y, mo)
+  return Math.ceil((dim - d + 1) / 7) === -n
+}
+
+// Does the recurrence rule (ignoring COUNT/UNTIL/EXDATE) put an occurrence on
+// calendar day `curN`, for a series that began on calendar day `startN`?
+function ruleMatchesDay(rule: Record<string, string>, startN: number, curN: number): boolean {
+  if (curN < startN) return false
+  const interval = Math.max(1, parseInt(rule.INTERVAL ?? '1', 10) || 1)
+  const start = fromDayNum(startN)
+  const cur = fromDayNum(curN)
+  const wd = weekdayOfDayNum(curN)
+  const byday = parseByDay(rule.BYDAY)
+  const bymonthday = rule.BYMONTHDAY ? rule.BYMONTHDAY.split(',').map(Number) : null
+  const bymonth = rule.BYMONTH ? rule.BYMONTH.split(',').map(Number) : null
+
+  const monthDayMatches = () => {
+    const dim = daysInMonth(cur.y, cur.mo)
+    if (bymonthday) return bymonthday.some((x) => (x > 0 ? x === cur.d : dim + x + 1 === cur.d))
+    if (byday.length) {
+      return byday.some((b) => b.wd === wd && (b.n === null || nthWeekdayMatches(b.n, cur.y, cur.mo, cur.d)))
+    }
+    return cur.d === start.d
+  }
+
+  switch (rule.FREQ) {
+    case 'DAILY':
+      if ((curN - startN) % interval !== 0) return false
+      if (bymonth && !bymonth.includes(cur.mo)) return false
+      if (byday.length && !byday.some((b) => b.wd === wd)) return false
+      return true
+    case 'WEEKLY': {
+      const wkst = Math.max(0, WEEKDAY_CODES.indexOf(rule.WKST ?? 'MO'))
+      const startWd = weekdayOfDayNum(startN)
+      const startWeek = startN - ((startWd - wkst + 7) % 7)
+      const curWeek = curN - ((wd - wkst + 7) % 7)
+      if (((curWeek - startWeek) / 7) % interval !== 0) return false
+      const days = byday.length ? byday.map((b) => b.wd) : [startWd]
+      return days.includes(wd)
+    }
+    case 'MONTHLY':
+      if (((cur.y - start.y) * 12 + (cur.mo - start.mo)) % interval !== 0) return false
+      return monthDayMatches()
+    case 'YEARLY':
+      if ((cur.y - start.y) % interval !== 0) return false
+      if (!(bymonth ?? [start.mo]).includes(cur.mo)) return false
+      return monthDayMatches()
+    default:
+      return false
+  }
+}
+
+// All of this feed's events that overlap the given time range,
+// expanding recurring series (DAILY/WEEKLY/MONTHLY/YEARLY with INTERVAL,
+// BYDAY, BYMONTHDAY, BYMONTH, COUNT, UNTIL, EXDATE, and edited/cancelled
+// single instances via RECURRENCE-ID).
+function eventsInRange(icsText: string, rangeStart: Date, rangeEnd: Date, timeZone: string): IcsEvent[] {
+  const raws = parseRawEvents(icsText)
+  const results: IcsEvent[] = []
+
+  const rs = localParts(rangeStart, timeZone)
+  const re = localParts(rangeEnd, timeZone)
+  const firstN = dayNum(rs.y, rs.mo, rs.d)
+  const lastN = dayNum(re.y, re.mo, re.d)
+  const overlapsRange = (s: Date, e: Date) => s < rangeEnd && e > rangeStart
+
+  // A moved/edited single instance of a series is its own VEVENT carrying a
+  // RECURRENCE-ID; the series itself must then skip that original date, and
+  // the standalone VEVENT stands in for it.
+  const replacedDates = new Map<string, Set<string>>()
+  for (const ev of raws) {
+    if (!ev.recurrenceId || !ev.uid) continue
+    try {
+      const orig = parseIcsDate(ev.recurrenceId.value, ev.recurrenceId.params, timeZone)
+      const set = replacedDates.get(ev.uid) ?? new Set<string>()
+      set.add(dateOnlyInZone(orig, timeZone))
+      replacedDates.set(ev.uid, set)
+    } catch {
+      // ignore an unparseable RECURRENCE-ID
+    }
+  }
+
+  for (const ev of raws) {
+    try {
+      if (ev.cancelled) continue
+      const allDay = isAllDayValue(ev.dtstart, ev.dtstartParams)
+      const start = parseIcsDate(ev.dtstart, ev.dtstartParams, timeZone)
+      let end: Date
+      if (ev.dtend) {
+        end = parseIcsDate(ev.dtend, ev.dtendParams, timeZone)
+      } else {
+        const dur = ev.duration ? parseIcsDuration(ev.duration) : null
+        end = new Date(start.getTime() + (dur ?? (allDay ? 86_400_000 : 60 * 60 * 1000)))
+      }
+      const durationMs = Math.max(0, end.getTime() - start.getTime())
+
+      if (!ev.rrule || ev.recurrenceId) {
+        if (overlapsRange(start, end)) results.push({ start, end })
+        continue
+      }
+
+      const rule = parseRrule(ev.rrule)
+      // Occurrences keep the same local wall-clock time every day (so a 10am
+      // meeting stays at 10am across DST changes), in the zone the event was
+      // written in.
+      const evZone = allDay ? timeZone : ev.dtstart.endsWith('Z') ? timeZone : resolveZone(ev.dtstartParams, timeZone)
+      const sp = localParts(start, evZone)
+      const startN = dayNum(sp.y, sp.mo, sp.d)
+
+      const skipDates = new Set<string>(replacedDates.get(ev.uid ?? '') ?? [])
+      for (const x of ev.exdates) {
+        try {
+          skipDates.add(dateOnlyInZone(parseIcsDate(x.value, x.params, timeZone), timeZone))
+        } catch {
+          // ignore an unparseable EXDATE
+        }
+      }
+
+      let untilMs = Infinity
+      if (rule.UNTIL) {
+        const u = rule.UNTIL
+        untilMs = /^\d{8}$/.test(u)
+          ? zonedTimeToUtc(Number(u.slice(0, 4)), Number(u.slice(4, 6)), Number(u.slice(6, 8)) + 1, 0, 0, 0, timeZone).getTime()
+          : parseIcsDate(u, '', timeZone).getTime()
+      }
+      const count = rule.COUNT ? parseInt(rule.COUNT, 10) : null
+
+      const occurrenceOn = (n: number): boolean => {
+        if (!ruleMatchesDay(rule, startN, n)) return false
+        const { y, mo, d } = fromDayNum(n)
+        if (zonedTimeToUtc(y, mo, d, sp.h, sp.mi, sp.s, evZone).getTime() > untilMs) return false
+        if (skipDates.has(dayString(n))) return false
+        if (count !== null) {
+          if (n - startN > 20_000) return false
+          let seen = 0
+          for (let i = startN; i <= n; i++) if (ruleMatchesDay(rule, startN, i)) seen++
+          if (seen > count) return false
+        }
+        return true
+      }
+
+      // An occurrence that began up to ceil(duration) days earlier can still
+      // be running on the target day (multi-day trips, overnight events).
+      const spanDays = Math.ceil(durationMs / 86_400_000)
+      for (let n = firstN - spanDays; n <= lastN; n++) {
+        if (!occurrenceOn(n)) continue
+        const { y, mo, d } = fromDayNum(n)
+        const occStart = zonedTimeToUtc(y, mo, d, sp.h, sp.mi, sp.s, evZone)
+        const occEnd = new Date(occStart.getTime() + durationMs)
+        if (overlapsRange(occStart, occEnd)) results.push({ start: occStart, end: occEnd })
+      }
+    } catch (err) {
+      // Skip events we can't confidently parse rather than risk a false match.
+      console.error('failed to parse ICS event', err)
     }
   }
 
@@ -281,19 +516,14 @@ const RIDE_BUSY_BUFFER_MIN = 15
 
 function busyWindow(shuttleDate: string, shuttleTime: string, timeZone: string): { start: Date; end: Date } {
   const [ph, pm] = shuttleTime.split(':').map(Number)
-  const pickupMinutes = ph * 60 + pm
-  const windowStartMin = pickupMinutes - RIDE_BUSY_BUFFER_MIN
-  const windowEndMin = pickupMinutes + RIDE_BUSY_BUFFER_MIN
-  const toHM = (mins: number) => {
-    const wrapped = ((mins % 1440) + 1440) % 1440
-    return { h: Math.floor(wrapped / 60), m: wrapped % 60 }
-  }
   const [y, mo, d] = shuttleDate.split('-').map(Number)
-  const startHM = toHM(windowStartMin)
-  const endHM = toHM(windowEndMin)
+  // Date.UTC (inside zonedTimeToUtc) normalizes out-of-range minutes, so
+  // "10 minutes past midnight minus 15" correctly lands on the previous
+  // evening of the previous day rather than wrapping to 23:55 of the SAME
+  // day (which produced an inverted window that could never conflict).
   return {
-    start: zonedTimeToUtc(y, mo, d, startHM.h, startHM.m, 0, timeZone),
-    end: zonedTimeToUtc(y, mo, d, endHM.h, endHM.m, 0, timeZone)
+    start: zonedTimeToUtc(y, mo, d, ph, pm - RIDE_BUSY_BUFFER_MIN, 0, timeZone),
+    end: zonedTimeToUtc(y, mo, d, ph, pm + RIDE_BUSY_BUFFER_MIN, 0, timeZone)
   }
 }
 
@@ -304,13 +534,21 @@ async function checkCalendarAvailability(
 ): Promise<{ available: boolean; checked: boolean; error?: string }> {
   if (!feedUrl) return { available: true, checked: false }
   try {
-    const res = await fetch(feedUrl)
+    // webcal:// is just https:// under another name (Apple/Outlook share
+    // links use it); fetch() can't open the webcal scheme itself.
+    const url = feedUrl.trim().replace(/^webcal:\/\//i, 'https://')
+    const res = await fetch(url)
     if (!res.ok) {
       return { available: true, checked: false, error: `feed fetch failed: ${res.status}` }
     }
     const text = await res.text()
+    // A 200 response that isn't actually a calendar (e.g. a sign-in page) would
+    // otherwise parse as "no events" and silently look like a free calendar.
+    if (!/BEGIN:VCALENDAR/i.test(text)) {
+      return { available: true, checked: false, error: 'feed is not an iCalendar (.ics) file' }
+    }
     const window = busyWindow(shuttleDate, shuttleTime, ICS_TIMEZONE)
-    const events = eventsOnDate(text, shuttleDate, ICS_TIMEZONE)
+    const events = eventsInRange(text, window.start, window.end, ICS_TIMEZONE)
     const conflict = events.some((ev) => ev.start < window.end && ev.end > window.start)
     return { available: !conflict, checked: true }
   } catch (err) {
@@ -532,6 +770,18 @@ Deno.serve(async (req) => {
         emailResults.push({ to: neighbor.email, sent: false, error: 'opted out of email notifications' })
       }
     }
+
+    console.log(
+      'availability',
+      JSON.stringify({
+        ride_request_id: rideRequest.id,
+        date: rideRequest.shuttle_date,
+        time: rideRequest.shuttle_time,
+        neighbors_in_pool: neighborPool.length,
+        asked,
+        checks: availabilityChecks.map(({ checked, available, error }) => ({ checked, available, error }))
+      })
+    )
 
     return new Response(
       JSON.stringify({
