@@ -100,7 +100,7 @@ input, select, textarea {
   font-size: 17px;
 }
 
-input[type="email"], input[type="date"], input[type="time"], input[type="text"] {
+input[type="email"], input[type="password"], input[type="date"], input[type="time"], input[type="text"] {
   width: 100%;
   height: 40px;
   padding: 0 12px;
