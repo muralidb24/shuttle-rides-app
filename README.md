@@ -1,4 +1,4 @@
-# Neighborhood shuttle rides
+# The Neighborhood Lift
 
 Coordinates rides to and from the community's airport shuttle stop: request a
 ride in either direction, neighbors get asked (via the app and email), the

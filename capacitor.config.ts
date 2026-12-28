@@ -2,7 +2,7 @@ import type { CapacitorConfig } from '@capacitor/cli'
 
 const config: CapacitorConfig = {
   appId: 'com.postalcolony.shuttlerides',
-  appName: 'Ride, please!',
+  appName: 'The Neighborhood Lift',
   webDir: 'dist',
   // Capacitor only makes the web view inspectable via Safari's Web
   // Inspector by default in Debug builds. Our TestFlight builds are

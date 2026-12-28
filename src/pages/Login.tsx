@@ -58,7 +58,7 @@ export default function Login() {
   return (
     <div style={{ padding: '2rem 1.25rem' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 20 }}>
-        <span style={{ fontWeight: 500, fontSize: 16 }}>Ride, please!</span>
+        <span style={{ fontWeight: 500, fontSize: 16 }}>The Neighborhood Lift</span>
       </div>
 
       {usePassword ? (

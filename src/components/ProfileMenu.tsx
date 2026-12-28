@@ -114,7 +114,7 @@ export default function ProfileMenu({ profile, onProfileChange }: Props) {
           >
             <FileText size={16} /> Terms of use
           </a>
-          <a href="mailto:rides@postalcolony.com?subject=Ride%2C%20please%20app%20feedback" className="menu-item">
+          <a href="mailto:rides@postalcolony.com?subject=The%20Neighborhood%20Lift%20app%20feedback" className="menu-item">
             <MessageCircle size={16} /> Send feedback
           </a>
           <button className="menu-item" onClick={toggleEmail}>
