@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Support - The Neighborhood Lift</title>
+    <style>
+      :root {
+        --text-primary: #1c1c1a;
+        --text-secondary: #5f5e5a;
+        --border: #ddd9d0;
+        --bg-accent: #e6f1fb;
+        --text-accent: #185fa5;
+        --surface: #ffffff;
+        --page-bg: #f5f4f0;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --text-primary: #f2f1ec;
+          --text-secondary: #b5b3aa;
+          --border: #38383d;
+          --bg-accent: #0c447c;
+          --text-accent: #b5d4f4;
+          --surface: #26262b;
+          --page-bg: #17171a;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--page-bg);
+        color: var(--text-primary);
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+        line-height: 1.6;
+      }
+      .wrap { max-width: 640px; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+      h1 { font-size: 22px; font-weight: 500; margin: 0 0 4px; }
+      .subtitle { color: var(--text-secondary); font-size: 14px; margin: 0 0 28px; }
+      h2 { font-size: 16px; font-weight: 500; margin: 28px 0 8px; }
+      p, li { font-size: 14px; color: var(--text-secondary); margin: 0 0 8px; }
+      ul { padding-left: 20px; margin: 0 0 8px; }
+      .card { background: var(--surface); border: 0.5px solid var(--border); border-radius: 12px; padding: 16px 18px; margin-bottom: 14px; }
+      a { color: var(--text-accent); }
+      .back { display: inline-block; margin-top: 24px; font-size: 13px; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h1>Support</h1>
+      <p class="subtitle">The Neighborhood Lift</p>
+
+      <div class="card">
+        <h2>Contact us</h2>
+        <p>Questions, problems or feedback: <a href="mailto:nbrlift@enworkofart.com?subject=The%20Neighborhood%20Lift%20support">nbrlift@enworkofart.com</a>. We usually reply within a few days.</p>
+      </div>
+
+      <div class="card">
+        <h2>Common questions</h2>
+        <p><strong>I didn't get my sign-in email.</strong> Check your spam folder, then request a new link. Each link works once and expires after a short time.</p>
+        <p><strong>How do I join my community?</strong> Ask an existing member for the community join code, or start your own community and share its code.</p>
+        <p><strong>How do I cancel a ride?</strong> Open the ride from your list of rides and choose cancel. The other person is notified.</p>
+        <p><strong>How do I delete my account?</strong> See <a href="delete-account.html">Delete your account</a>.</p>
+      </div>
+
+      <div class="card">
+        <h2>More</h2>
+        <p><a href="guide.html">User guide</a> &middot; <a href="privacy.html">Privacy policy</a> &middot; <a href="terms.html">Terms of use</a></p>
+      </div>
+      <a class="back" href="./">&larr; Back to the app</a>
+    </div>
+  </body>
+</html>
